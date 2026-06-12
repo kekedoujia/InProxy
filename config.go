@@ -292,39 +292,70 @@ func (s *Store) IsHTTPHost(host string) bool {
 
 // UpsertSite adds or updates an HTTP site and all its routes (unique by host).
 // Empty oldHost = add.
+// eqExact compares keys case-sensitively (forward/DNAT names).
+func eqExact(a, b string) bool { return a == b }
+
+// upsertByKey adds (oldKey=="") or updates item in list, keyed by keyOf and
+// compared with eq. kind is used in error messages. Returns the updated list.
+func upsertByKey[T any](list []T, oldKey string, item T, keyOf func(T) string, eq func(a, b string) bool, kind string) ([]T, error) {
+	find := func(k string) int {
+		for i := range list {
+			if eq(keyOf(list[i]), k) {
+				return i
+			}
+		}
+		return -1
+	}
+	newKey := keyOf(item)
+	if oldKey == "" { // add
+		if find(newKey) >= 0 {
+			return nil, fmt.Errorf("%s %q already exists", kind, newKey)
+		}
+		return append(list, item), nil
+	}
+	if !eq(oldKey, newKey) && find(newKey) >= 0 { // renamed onto an existing key
+		return nil, fmt.Errorf("%s %q already exists", kind, newKey)
+	}
+	if i := find(oldKey); i >= 0 {
+		list[i] = item
+		return list, nil
+	}
+	return nil, fmt.Errorf("%s %q to update does not exist", kind, oldKey)
+}
+
+// deleteByKey removes the item with key k from list.
+func deleteByKey[T any](list []T, k string, keyOf func(T) string, eq func(a, b string) bool, kind string) ([]T, error) {
+	out := list[:0]
+	removed := false
+	for _, e := range list {
+		if eq(keyOf(e), k) {
+			removed = true
+			continue
+		}
+		out = append(out, e)
+	}
+	if !removed {
+		return nil, fmt.Errorf("%s %q does not exist", kind, k)
+	}
+	return out, nil
+}
+
+func siteHost(s HTTPSite) string { return s.Host }
+func fwdName(f Forward) string   { return f.Name }
+func dnatName(d DNATRule) string { return d.Name }
+func domainHost(d Domain) string { return d.Host }
+
 func (s *Store) UpsertSite(oldHost string, site HTTPSite) error {
 	if err := validateSite(&site); err != nil {
 		return err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	idx := -1
-	for i, e := range s.sites {
-		if strings.EqualFold(e.Host, site.Host) {
-			idx = i
-		}
+	list, err := upsertByKey(s.sites, oldHost, site, siteHost, strings.EqualFold, "site")
+	if err != nil {
+		return err
 	}
-	if oldHost == "" { // add
-		if idx >= 0 {
-			return fmt.Errorf("site %q already exists", site.Host)
-		}
-		s.sites = append(s.sites, site)
-	} else { // update
-		if !strings.EqualFold(oldHost, site.Host) && idx >= 0 {
-			return fmt.Errorf("site %q already exists", site.Host)
-		}
-		found := false
-		for i := range s.sites {
-			if strings.EqualFold(s.sites[i].Host, oldHost) {
-				s.sites[i] = site
-				found = true
-				break
-			}
-		}
-		if !found {
-			return fmt.Errorf("site %q to update does not exist", oldHost)
-		}
-	}
+	s.sites = list
 	return s.commitLocked()
 }
 
@@ -332,19 +363,11 @@ func (s *Store) UpsertSite(oldHost string, site HTTPSite) error {
 func (s *Store) DeleteSite(host string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	out := s.sites[:0]
-	removed := false
-	for _, st := range s.sites {
-		if strings.EqualFold(st.Host, host) {
-			removed = true
-			continue
-		}
-		out = append(out, st)
+	list, err := deleteByKey(s.sites, host, siteHost, strings.EqualFold, "site")
+	if err != nil {
+		return err
 	}
-	if !removed {
-		return fmt.Errorf("site %q does not exist", host)
-	}
-	s.sites = out
+	s.sites = list
 	return s.commitLocked()
 }
 
@@ -543,12 +566,6 @@ func (s *Store) UpsertForward(oldName string, f Forward) error {
 		return err
 	}
 	s.mu.Lock()
-	idx := -1
-	for i, e := range s.forwards {
-		if e.Name == f.Name {
-			idx = i
-		}
-	}
 	// no two forwards may bind the same proto + listen address
 	for _, e := range s.forwards {
 		if e.Name != f.Name && e.Proto == f.Proto && e.Listen == f.Listen {
@@ -556,30 +573,12 @@ func (s *Store) UpsertForward(oldName string, f Forward) error {
 			return fmt.Errorf("%s listen address %q is already used by forward %q", f.Proto, f.Listen, e.Name)
 		}
 	}
-	if oldName == "" { // add
-		if idx >= 0 {
-			s.mu.Unlock()
-			return fmt.Errorf("forward %q already exists", f.Name)
-		}
-		s.forwards = append(s.forwards, f)
-	} else { // update
-		if oldName != f.Name && idx >= 0 {
-			s.mu.Unlock()
-			return fmt.Errorf("forward %q already exists", f.Name)
-		}
-		found := false
-		for i := range s.forwards {
-			if s.forwards[i].Name == oldName {
-				s.forwards[i] = f
-				found = true
-				break
-			}
-		}
-		if !found {
-			s.mu.Unlock()
-			return fmt.Errorf("forward %q to update does not exist", oldName)
-		}
+	list, err := upsertByKey(s.forwards, oldName, f, fwdName, eqExact, "forward")
+	if err != nil {
+		s.mu.Unlock()
+		return err
 	}
+	s.forwards = list
 	if err := s.persistLocked(); err != nil {
 		s.mu.Unlock()
 		return err
@@ -592,20 +591,12 @@ func (s *Store) UpsertForward(oldName string, f Forward) error {
 // DeleteForward removes a forward by name.
 func (s *Store) DeleteForward(name string) error {
 	s.mu.Lock()
-	out := s.forwards[:0]
-	removed := false
-	for _, f := range s.forwards {
-		if f.Name == name {
-			removed = true
-			continue
-		}
-		out = append(out, f)
-	}
-	if !removed {
+	list, err := deleteByKey(s.forwards, name, fwdName, eqExact, "forward")
+	if err != nil {
 		s.mu.Unlock()
-		return fmt.Errorf("forward %q does not exist", name)
+		return err
 	}
-	s.forwards = out
+	s.forwards = list
 	if err := s.persistLocked(); err != nil {
 		s.mu.Unlock()
 		return err
@@ -644,12 +635,6 @@ func (s *Store) UpsertDNAT(oldName string, d DNATRule) error {
 		return err
 	}
 	s.mu.Lock()
-	idx := -1
-	for i, e := range s.dnat {
-		if e.Name == d.Name {
-			idx = i
-		}
-	}
 	// no two rules may claim the same proto + public port
 	for _, e := range s.dnat {
 		if e.Name != d.Name && e.Proto == d.Proto && e.ListenPort == d.ListenPort {
@@ -657,30 +642,12 @@ func (s *Store) UpsertDNAT(oldName string, d DNATRule) error {
 			return fmt.Errorf("%s port %d is already used by rule %q", d.Proto, d.ListenPort, e.Name)
 		}
 	}
-	if oldName == "" { // add
-		if idx >= 0 {
-			s.mu.Unlock()
-			return fmt.Errorf("rule %q already exists", d.Name)
-		}
-		s.dnat = append(s.dnat, d)
-	} else { // update
-		if oldName != d.Name && idx >= 0 {
-			s.mu.Unlock()
-			return fmt.Errorf("rule %q already exists", d.Name)
-		}
-		found := false
-		for i := range s.dnat {
-			if s.dnat[i].Name == oldName {
-				s.dnat[i] = d
-				found = true
-				break
-			}
-		}
-		if !found {
-			s.mu.Unlock()
-			return fmt.Errorf("rule %q to update does not exist", oldName)
-		}
+	list, err := upsertByKey(s.dnat, oldName, d, dnatName, eqExact, "rule")
+	if err != nil {
+		s.mu.Unlock()
+		return err
 	}
+	s.dnat = list
 	if err := s.persistLocked(); err != nil {
 		s.mu.Unlock()
 		return err
@@ -693,20 +660,12 @@ func (s *Store) UpsertDNAT(oldName string, d DNATRule) error {
 // DeleteDNAT removes a DNAT rule by name.
 func (s *Store) DeleteDNAT(name string) error {
 	s.mu.Lock()
-	out := s.dnat[:0]
-	removed := false
-	for _, d := range s.dnat {
-		if d.Name == name {
-			removed = true
-			continue
-		}
-		out = append(out, d)
-	}
-	if !removed {
+	list, err := deleteByKey(s.dnat, name, dnatName, eqExact, "rule")
+	if err != nil {
 		s.mu.Unlock()
-		return fmt.Errorf("rule %q does not exist", name)
+		return err
 	}
-	s.dnat = out
+	s.dnat = list
 	if err := s.persistLocked(); err != nil {
 		s.mu.Unlock()
 		return err
@@ -770,36 +729,12 @@ func (s *Store) UpsertDomain(oldHost string, d Domain) error {
 		return err
 	}
 	s.mu.Lock()
-	idx := -1
-	for i, e := range s.domains {
-		if strings.EqualFold(e.Host, d.Host) {
-			idx = i
-		}
+	list, err := upsertByKey(s.domains, oldHost, d, domainHost, strings.EqualFold, "domain")
+	if err != nil {
+		s.mu.Unlock()
+		return err
 	}
-	if oldHost == "" { // add
-		if idx >= 0 {
-			s.mu.Unlock()
-			return fmt.Errorf("domain %q already exists", d.Host)
-		}
-		s.domains = append(s.domains, d)
-	} else { // update
-		if !strings.EqualFold(oldHost, d.Host) && idx >= 0 {
-			s.mu.Unlock()
-			return fmt.Errorf("domain %q already exists", d.Host)
-		}
-		found := false
-		for i := range s.domains {
-			if strings.EqualFold(s.domains[i].Host, oldHost) {
-				s.domains[i] = d
-				found = true
-				break
-			}
-		}
-		if !found {
-			s.mu.Unlock()
-			return fmt.Errorf("domain %q to update does not exist", oldHost)
-		}
-	}
+	s.domains = list
 	if err := s.commitLocked(); err != nil {
 		s.mu.Unlock()
 		return err
@@ -812,20 +747,12 @@ func (s *Store) UpsertDomain(oldHost string, d Domain) error {
 // DeleteDomain removes a domain (and all its forwards) by host.
 func (s *Store) DeleteDomain(host string) error {
 	s.mu.Lock()
-	out := s.domains[:0]
-	removed := false
-	for _, d := range s.domains {
-		if strings.EqualFold(d.Host, host) {
-			removed = true
-			continue
-		}
-		out = append(out, d)
-	}
-	if !removed {
+	list, err := deleteByKey(s.domains, host, domainHost, strings.EqualFold, "domain")
+	if err != nil {
 		s.mu.Unlock()
-		return fmt.Errorf("domain %q does not exist", host)
+		return err
 	}
-	s.domains = out
+	s.domains = list
 	if err := s.commitLocked(); err != nil {
 		s.mu.Unlock()
 		return err

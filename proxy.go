@@ -11,6 +11,27 @@ import (
 )
 
 // buildProxy constructs a reverse proxy for one route.
+// buildTransport clones the default transport and sizes the connection pool
+// (the default caps idle conns per host at 2, causing churn under load). A TLS
+// client config is attached only when needed: skipVerify disables backend cert
+// verification; serverName sets the SNI verified against the backend cert.
+func buildTransport(maxConns int, skipVerify bool, serverName string) *http.Transport {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	if maxConns > 0 {
+		tr.MaxConnsPerHost = maxConns
+		tr.MaxIdleConnsPerHost = maxConns
+	} else {
+		tr.MaxIdleConnsPerHost = 100
+	}
+	if skipVerify || serverName != "" {
+		tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: skipVerify}
+		if !skipVerify && serverName != "" {
+			tr.TLSClientConfig.ServerName = serverName
+		}
+	}
+	return tr
+}
+
 func buildProxy(r Route) (*httputil.ReverseProxy, error) {
 	target, err := url.Parse(r.Target)
 	if err != nil {
@@ -18,17 +39,7 @@ func buildProxy(r Route) (*httputil.ReverseProxy, error) {
 	}
 	prefix := "/" + r.Prefix
 
-	// Tune the connection pool to the configured concurrency. The default
-	// transport caps idle connections per host at 2, which causes connection
-	// churn under load; size the pool to the concurrency limit instead.
-	tr := http.DefaultTransport.(*http.Transport).Clone()
-	if r.MaxConcurrent > 0 {
-		tr.MaxConnsPerHost = r.MaxConcurrent
-		tr.MaxIdleConnsPerHost = r.MaxConcurrent
-	} else {
-		tr.MaxIdleConnsPerHost = 100
-	}
-
+	tr := buildTransport(r.MaxConcurrent, false, "")
 	rp := &httputil.ReverseProxy{
 		Transport: tr,
 		Director: func(req *http.Request) {
@@ -83,14 +94,11 @@ func buildTerminateProxy(host string, f PortForward) (*httputil.ReverseProxy, er
 	if err != nil {
 		return nil, err
 	}
-	tr := http.DefaultTransport.(*http.Transport).Clone()
-	tr.MaxIdleConnsPerHost = 100
-	if f.BackendTLS {
-		tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: f.SkipVerify}
-		if !f.SkipVerify {
-			tr.TLSClientConfig.ServerName = target.Hostname()
-		}
+	sn := ""
+	if f.BackendTLS && !f.SkipVerify {
+		sn = target.Hostname()
 	}
+	tr := buildTransport(0, f.BackendTLS && f.SkipVerify, sn)
 	rp := &httputil.ReverseProxy{
 		Transport: tr,
 		Director: func(req *http.Request) {
