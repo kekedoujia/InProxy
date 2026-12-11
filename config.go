@@ -18,7 +18,7 @@ import (
 
 // Route maps a public path prefix to an internal backend service (under one HTTPSite).
 type Route struct {
-	Prefix        string `json:"prefix"`         // public prefix, e.g. "serviceA" (no leading slash)
+	Prefix        string `json:"prefix"`         // public prefix, e.g. "serviceA" (no leading slash); "/" = domain root (catch-all)
 	Target        string `json:"target"`         // backend address, e.g. "http://10.8.0.5:8080"
 	StripPrefix   bool   `json:"strip_prefix"`   // whether to strip /prefix when forwarding
 	Description   string `json:"description"`    // notes
@@ -111,6 +111,13 @@ type compiledRoute struct {
 
 // prefixPattern restricts a prefix to safe URL path characters.
 var prefixPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]*$`)
+
+// rootPrefix is the Route.Prefix value of a domain's root mapping: it matches
+// every path under the host that no named prefix claims.
+const rootPrefix = "/"
+
+// IsRoot reports whether r is the domain's root ("/") mapping.
+func (r Route) IsRoot() bool { return r.Prefix == rootPrefix }
 
 // reserved prefixes may not be claimed by business routes (admin / health).
 var reserved = map[string]bool{"_admin": true, "_healthz": true}
@@ -266,13 +273,17 @@ func (s *Store) ListSites() []HTTPSite {
 }
 
 // MatchSite returns the enabled route under host with the longest matching
-// prefix (case-insensitive host).
+// prefix (case-insensitive host). The root ("/") route, if any, is sorted last
+// and catches every path no named prefix claims.
 func (s *Store) MatchSite(host, path string) (*compiledRoute, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	routes := s.compiledSites[strings.ToLower(host)]
 	for i := range routes {
 		c := &routes[i]
+		if c.IsRoot() {
+			return c, true
+		}
 		p := "/" + c.Prefix
 		if path == p || strings.HasPrefix(path, p+"/") {
 			return c, true
@@ -381,7 +392,11 @@ func validateSite(site *HTTPSite) error {
 	seen := map[string]bool{}
 	for i := range site.Routes {
 		r := &site.Routes[i]
-		r.Prefix = strings.Trim(strings.TrimSpace(r.Prefix), "/")
+		raw := strings.TrimSpace(r.Prefix)
+		r.Prefix = strings.Trim(raw, "/")
+		if r.Prefix == "" && raw != "" { // "/" (only slashes) = domain root
+			r.Prefix = rootPrefix
+		}
 		r.Target = strings.TrimSpace(r.Target)
 		r.Description = strings.TrimSpace(r.Description)
 		if err := validate(*r); err != nil {
@@ -396,8 +411,11 @@ func validateSite(site *HTTPSite) error {
 }
 
 func validate(r Route) error {
-	if !prefixPattern.MatchString(r.Prefix) {
-		return errors.New("prefix may contain only letters, digits, underscore and hyphen, and must start with a letter or digit")
+	if r.Prefix == "" {
+		return errors.New("path prefix is required (use / to map the domain root)")
+	}
+	if !r.IsRoot() && !prefixPattern.MatchString(r.Prefix) {
+		return errors.New("prefix must be / (domain root), or contain only letters, digits, underscore and hyphen and start with a letter or digit")
 	}
 	if reserved[r.Prefix] {
 		return fmt.Errorf("prefix %q is reserved and cannot be used", r.Prefix)
@@ -444,8 +462,12 @@ func (s *Store) recompileLocked() error {
 			}
 			crs = append(crs, cr)
 		}
-		// longest prefix first, so /a does not steal requests meant for /ab
+		// longest prefix first, so /a does not steal requests meant for /ab;
+		// the root ("/") catch-all always goes last
 		sort.SliceStable(crs, func(i, j int) bool {
+			if crs[i].IsRoot() != crs[j].IsRoot() {
+				return crs[j].IsRoot()
+			}
 			return len(crs[i].Prefix) > len(crs[j].Prefix)
 		})
 		sites[strings.ToLower(st.Host)] = crs // entry exists even with no routes (still needs a cert)

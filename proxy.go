@@ -37,7 +37,11 @@ func buildProxy(r Route) (*httputil.ReverseProxy, error) {
 	if err != nil {
 		return nil, err
 	}
+	root := r.IsRoot()
 	prefix := "/" + r.Prefix
+	if root {
+		prefix = "/" // root mapping: nothing to strip, path is forwarded as-is
+	}
 
 	tr := buildTransport(r.MaxConcurrent, false, "")
 	rp := &httputil.ReverseProxy{
@@ -47,7 +51,7 @@ func buildProxy(r Route) (*httputil.ReverseProxy, error) {
 			req.URL.Host = target.Host
 
 			path := req.URL.Path
-			if r.StripPrefix {
+			if r.StripPrefix && !root {
 				path = strings.TrimPrefix(path, prefix)
 				if path == "" {
 					path = "/"
@@ -63,7 +67,11 @@ func buildProxy(r Route) (*httputil.ReverseProxy, error) {
 			if _, ok := req.Header["X-Forwarded-Host"]; !ok {
 				req.Header.Set("X-Forwarded-Host", req.Header.Get("Host"))
 			}
-			req.Header.Set("X-Forwarded-Prefix", prefix)
+			if root {
+				req.Header.Del("X-Forwarded-Prefix") // served at the root: no prefix
+			} else {
+				req.Header.Set("X-Forwarded-Prefix", prefix)
+			}
 			// X-Forwarded-For is appended automatically by ReverseProxy; add Proto here
 			if req.TLS != nil {
 				req.Header.Set("X-Forwarded-Proto", "https")

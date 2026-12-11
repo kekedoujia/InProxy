@@ -108,6 +108,8 @@ Open `http://<internal-IP>:<port>/_admin` from the internal network, sign in, an
 
 - **Public path prefix**: e.g. `finance` → public `https://tools.aperture-x.com/finance/...`
 - **Backend address**: internal service `http://10.8.0.5:8080`
+- **Root mapping**: prefix `/` maps the domain root — every path no other prefix claims is
+  forwarded as-is (strip does not apply, no `X-Forwarded-Prefix`). One per domain.
 - **Strip prefix**: checked → `/finance/api` forwards as backend `/api`; unchecked → forwarded
   as-is, with an `X-Forwarded-Prefix: /finance` header so the backend can build correct links.
 

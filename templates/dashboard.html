@@ -20,7 +20,8 @@
     </div>
     <p class="lead">Each domain reverse-proxies path prefixes to internal HTTP backends. inproxy
        terminates TLS with an automatic Let's Encrypt cert (DNS must point here), routes by
-       <b>(domain, longest path prefix)</b>, and can strip the prefix. A path that matches no route
+       <b>(domain, longest path prefix)</b>, and can strip the prefix. A <code>/</code> path maps the
+       domain root: it catches everything no other prefix claims. A path that matches no route
        falls back to a Domains whole-site rule for that host. Changes apply immediately.</p>
 
     <table>
@@ -46,7 +47,7 @@
         {{range $j, $r := $s.Routes}}
         <tr{{if and (eq $j 0) (gt $i 0)}} class="grp"{{end}}>
           {{if eq $j 0}}<td rowspan="{{$n}}"><code>{{$s.Host}}</code>{{if $s.Description}}<div class="rnote">{{$s.Description}}</div>{{end}}</td>{{end}}
-          <td><code>/{{$r.Prefix}}/</code></td>
+          <td><code>{{if eq $r.Prefix "/"}}/{{else}}/{{$r.Prefix}}/{{end}}</code></td>
           <td><code>{{$r.Target}}</code>{{if not $r.Enabled}} <span class="badge off">disabled</span>{{end}}</td>
           <td class="rnote">{{$r.Description}}</td>
           {{if eq $j 0}}<td rowspan="{{$n}}" class="actions">
@@ -109,7 +110,8 @@
             <tbody id="route-rows"></tbody>
           </table>
           <div class="hint">prefix <code>finance</code> → public <code>/finance/…</code>; strip = forward
-             <code>/finance/api</code> as <code>/api</code>. Max = max concurrency (0 = unlimited).</div>
+             <code>/finance/api</code> as <code>/api</code>. Prefix <code>/</code> = domain root (everything no
+             other prefix matches, forwarded as-is; strip does not apply). Max = max concurrency (0 = unlimited).</div>
         </form>
       </div>
     </div>
@@ -126,7 +128,7 @@
     let current = null;
 
     function rowCells() {
-      return '<td><input class="r-prefix" type="text" placeholder="finance"></td>'
+      return '<td><input class="r-prefix" type="text" placeholder="finance or /"></td>'
         + '<td><input class="r-target" type="text" placeholder="http://10.8.0.5:8080"></td>'
         + '<td class="c"><input type="checkbox" class="r-strip"></td>'
         + '<td><input class="r-maxc" type="text" inputmode="numeric" placeholder="0"></td>'
@@ -146,12 +148,18 @@
       row.querySelector('.r-note').value = rt.description || '';
       return row;
     }
+    // "/" (or only slashes) = domain root; otherwise drop surrounding slashes
+    function normPrefix(v) {
+      v = v.trim();
+      const p = v.replace(/^\/+|\/+$/g, '');
+      return (p === '' && v !== '') ? '/' : p;
+    }
     function collectRoutes() {
       const out = [];
       rows.querySelectorAll('tr').forEach(row => {
         const mc = parseInt(row.querySelector('.r-maxc').value.trim(), 10);
         out.push({
-          prefix: row.querySelector('.r-prefix').value.trim().replace(/^\/+|\/+$/g, ''),
+          prefix: normPrefix(row.querySelector('.r-prefix').value),
           target: row.querySelector('.r-target').value.trim(),
           strip_prefix: row.querySelector('.r-strip').checked,
           max_concurrent: isNaN(mc) ? 0 : mc,

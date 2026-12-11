@@ -84,7 +84,8 @@ func main() {
 			return
 		}
 		host := hostOnly(r.Host)
-		// HTTP service: a path-prefix route under this host (more specific) wins
+		// HTTP service: a path-prefix route under this host (more specific) wins;
+		// the host's root ("/") route, if set, catches everything else
 		if c, ok := store.MatchSite(host, r.URL.Path); ok {
 			c.serve(w, r)
 			return
